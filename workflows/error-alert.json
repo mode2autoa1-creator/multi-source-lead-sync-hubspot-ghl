@@ -1,0 +1,86 @@
+{
+  "name": "Realty Lead Sync · Error alert",
+  "nodes": [
+    {
+      "name": "Lead sync failed",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "name": "Format alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Telegram chat that receives the alerts. Empty = nothing is sent.\nconst ALERT_CHAT_ID = '';\nif (!ALERT_CHAT_ID) return [];\n\n// At most 5 alerts in 10 minutes: an outage or an attack must not flood the chat.\nconst memory = $getWorkflowStaticData('global');\nconst now = Date.now();\nmemory.sent = (memory.sent || []).filter((t) => now - t < 600000);\nif (memory.sent.length >= 5) return [];\nmemory.sent.push(now);\nconst last = memory.sent.length === 5;\n\nconst esc = (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n// HubSpot can repeat a lead's email or phone in its error text; the chat does not need them.\nconst mask = (v) => v.replace(/[^\\s@\"'<>]+@[^\\s@\"'<>]+/g, '[email]').replace(/\\+\\d[\\d\\s().-]{6,}\\d/g, '[phone]');\nconst d = $input.first().json;\nconst run = d.execution || {};\nconst error = run.error || (d.trigger && d.trigger.error) || {};\nconst lines = [\n  '<b>Lead sync stopped: a lead needs attention</b>',\n  'Workflow: ' + esc((d.workflow && d.workflow.name) || 'unknown'),\n  'Step: ' + esc(run.lastNodeExecuted || 'trigger'),\n  'Error: ' + esc(mask(String(error.message || 'no details').slice(0, 1000)).slice(0, 500)),\n];\nif (run.url) lines.push('Open the run: ' + esc(run.url));\nif (last) lines.push('More alerts are paused for up to 10 minutes. Check the failed runs in n8n.');\nreturn [{ json: { chatId: ALERT_CHAT_ID, text: lines.join('\\n') } }];\n"
+      }
+    },
+    {
+      "name": "Send alert to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Telegram bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Lead sync failed": {
+      "main": [
+        [
+          {
+            "node": "Format alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format alert": {
+      "main": [
+        [
+          {
+            "node": "Send alert to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

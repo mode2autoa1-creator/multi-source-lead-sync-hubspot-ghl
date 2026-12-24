@@ -1,0 +1,1301 @@
+{
+  "name": "Realty Lead Sync",
+  "nodes": [
+    {
+      "name": "Website form",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "realty-viewing-request",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "https://YOUR_SITE",
+          "ignoreBots": true,
+          "onlyRunIf": "={{ Boolean($json.body && ($json.body.email || $json.body.phone)) }}"
+        }
+      }
+    },
+    {
+      "name": "Clean and check lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1080,
+        200
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Settings: the only part that changes between projects.\nconst config = {\n  \"business\": {\n    \"name\": \"Harbor Realty\"\n  },\n  \"hubspot\": {\n    \"pipelineId\": \"YOUR_PIPELINE_ID\",\n    \"stages\": {\n      \"new\": \"YOUR_STAGE_NEW_ID\"\n    },\n    \"closedStages\": [\n      \"closedwon\",\n      \"closedlost\"\n    ],\n    \"owners\": [\n      \"YOUR_OWNER_ID\"\n    ],\n    \"telegramIdProperty\": \"telegram_id\",\n    \"leadChannelProperty\": \"lead_chanel\",\n    \"leadChannelValues\": {\n      \"website\": \"Website\",\n      \"telegram\": \"Telegram\",\n      \"ghl\": \"GHL\"\n    }\n  },\n  \"ghl\": {\n    \"locationId\": \"YOUR_GHL_LOCATION_ID\",\n    \"syncTag\": \"hubspot_sync\"\n  },\n  \"channels\": [\n    \"website\",\n    \"telegram\",\n    \"ghl\"\n  ],\n  \"channelLabels\": {\n    \"website\": \"Website\",\n    \"telegram\": \"Telegram\",\n    \"ghl\": \"GoHighLevel\"\n  },\n  \"callbackMinutes\": 5,\n  \"defaultRegionCode\": \"+1\",\n  \"nationalNumberLength\": 10,\n  \"limits\": {\n    \"perSenderPer10Min\": 5,\n    \"perTelegramUserPer10Min\": 10\n  }\n};\n\n// Generated from src/dedupe_core.js by scripts/build_code_nodes.js. Edit there, run the tests, then rebuild.\n\nconst EMAIL_RE = /^[a-z0-9!#$%&'*+/=?^_{|}~-]+(?:\\.[a-z0-9!#$%&'*+/=?^_{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$/i;\n\n// Public input: only text and numbers count. Objects and arrays become empty text, so a crafted\n// request cannot crash the run.\nfunction asText(v) {\n  return typeof v === 'string' || typeof v === 'number' ? String(v) : '';\n}\n\n// Cut to a length without leaving half of an emoji, which HubSpot could refuse.\nfunction cut(s, max) {\n  return s.slice(0, max).replace(/[\\ud800-\\udbff](?![\\udc00-\\udfff])|(?<![\\ud800-\\udbff])[\\udc00-\\udfff]/g, '');\n}\n\nfunction cleanText(v, max = 1000) {\n  return cut(asText(v)\n    .replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]/g, '')\n    .replace(/\\r\\n?/g, '\\n')\n    .trim(), max);\n}\n\nfunction cleanName(v) {\n  return cut(cleanText(v, 200).replace(/[<>]/g, '').replace(/\\s+/g, ' ').trim(), 80);\n}\n\nfunction splitName(full) {\n  const parts = cleanName(full).split(' ').filter(Boolean);\n  return { firstname: parts[0] || '', lastname: parts.slice(1).join(' ') };\n}\n\nfunction normalizeEmail(v) {\n  const s = asText(v).trim().toLowerCase();\n  return s.length <= 254 && EMAIL_RE.test(s) ? s : '';\n}\n\n// Phone in international format (E.164). A number without a country code is accepted only when it\n// has the length of a number of the default region; otherwise the country is unknown and '' is returned.\n// Tuned for North American numbers; a client deployment would use libphonenumber.\nfunction normalizePhone(v, region = config.defaultRegionCode, nationalLength = config.nationalNumberLength) {\n  let s = asText(v).trim();\n  if (!s || s.length > 40) return ''; // no phone is this long, and the pattern below is slow on long input\n  s = s.replace(/\\s*(?:ext|x)\\.?\\s*\\d{1,6}$/i, '');\n  const plus = s.startsWith('+') || s.startsWith('00');\n  if (plus) s = s.replace('(0)', ''); // \"+44 (0)20 ...\": the zero is dialled only inside the country\n  s = s.replace(/^00/, '').replace(/\\D/g, '');\n  const rd = asText(region).replace(/\\D/g, '');\n  const full = Boolean(rd) && s.startsWith(rd) && s.length === rd.length + nationalLength;\n  if (full) return '+' + s; // \"+1 415 555 0100\" or \"1 415 555 0100\"\n  if (plus) return s.length >= 8 && s.length <= 15 && !s.startsWith('0') && !(rd && s.startsWith(rd)) ? '+' + s : '';\n  return rd && s.length === nationalLength ? '+' + rd + s : '';\n}\n\nfunction normalizeTelegramId(v) {\n  const s = asText(v).trim();\n  return /^\\d{3,20}$/.test(s) ? s : '';\n}\n\nfunction escapeHtml(v) {\n  return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n}\n\n// Free text from Telegram: \"Anna Petrova +1 415 555 0100\" -> name and phone; anything else is a message.\nfunction parseTelegramText(text) {\n  const t = cleanText(text, 1000);\n  const emailMatch = t.match(/[^\\s@<>()\",;:]+@[^\\s@<>()\",;:]+\\.[a-z]{2,}/i);\n  const email = emailMatch ? normalizeEmail(emailMatch[0]) : '';\n  let rest = emailMatch ? t.replace(emailMatch[0], ' ') : t;\n  const phoneMatch = rest.match(/(?:\\+|00)?\\d[\\d\\s().-]{6,}\\d/);\n  let digits = phoneMatch ? phoneMatch[0] : '';\n  // \"+1 415 555 0100 2-bedroom\": drop the last group of digits until the rest is a phone number.\n  while (digits && !normalizePhone(digits)) digits = digits.replace(/(?:^|[\\s().-]+)\\+?\\d*$/, '');\n  const phone = digits.replace(/\\D/g, '').length >= 9 ? normalizePhone(digits) : '';\n  if (phone) rest = rest.replace(digits, ' ');\n  rest = rest.replace(/\\s+/g, ' ').trim().replace(/^[\\s,;:.\\-–—]+|[\\s,;:.\\-–—]+$/g, '');\n  const hasContact = Boolean(email || phone);\n  // A name is the words before or after the contact, in one piece: \"Anna Petrova +1 415 555 0100\".\n  // \"Call me at +1 ... please\" leaves words on both sides, so it stays a message.\n  const looksLikeName = rest.length <= 60 && t.includes(rest)\n    && /^\\p{L}[\\p{L}'’.-]*(?: \\p{L}[\\p{L}'’.-]*){0,3}$/u.test(rest);\n  // \"Sarah Miller +1 415 555 0100 Can I view it on Saturday?\": two to four capitalized words before the contact.\n  const contactAt = Math.min(...[phone && digits, emailMatch && emailMatch[0]].filter(Boolean).map((x) => t.indexOf(x)));\n  const before = hasContact ? t.slice(0, contactAt).trim().replace(/[\\s,;:.\\-–—]+$/, '') : '';\n  const nameBefore = before.length <= 60 && /^\\p{Lu}[\\p{L}'’.-]*(?: \\p{Lu}[\\p{L}'’.-]*){1,3}$/u.test(before) ? before : '';\n  return {\n    email,\n    phone,\n    name: hasContact && looksLikeName ? rest : nameBefore,\n    message: hasContact && (looksLikeName || !rest) ? '' : t,\n  };\n}\n\n// One Telegram update -> { kind: 'ignore' | 'start' | 'lead', ... }.\nfunction fromTelegram(update) {\n  const m = update && update.message;\n  if (!m || !m.chat || m.chat.type !== 'private' || !m.from || m.from.is_bot) return { kind: 'ignore' };\n  const telegramId = normalizeTelegramId(m.from.id);\n  const base = {\n    chatId: String(m.chat.id),\n    telegramId,\n    profileName: cleanName([m.from.first_name, m.from.last_name].filter(Boolean).join(' ')),\n  };\n  if (m.contact) {\n    // \"Share my phone\" sends the user's own contact (with their user_id). A forwarded card or an\n    // address-book contact of someone else is not used as the lead's phone.\n    const own = Boolean(m.contact.user_id) && String(m.contact.user_id) === String(m.from.id);\n    const p = String(m.contact.phone_number || '');\n    return {\n      kind: 'lead',\n      ...base,\n      raw: {\n        name: own ? cleanName([m.contact.first_name, m.contact.last_name].filter(Boolean).join(' ')) : '',\n        phone: own ? normalizePhone(p.startsWith('+') ? p : '+' + p) : '',\n        email: '',\n        message: own ? '' : 'Shared a contact card that is not their own.',\n        telegramId,\n        trusted: own, // Telegram confirms that the number belongs to this account\n      },\n    };\n  }\n  const text = typeof m.text === 'string' ? m.text : '';\n  if (/^\\/start\\b/i.test(text.trim())) return { kind: 'start', ...base };\n  if (!text.trim()) return { kind: 'ignore' }; // stickers, photos, voice notes: not handled here\n  const p = parseTelegramText(text);\n  return { kind: 'lead', ...base, raw: { name: p.name, phone: p.phone, email: p.email, message: p.message, telegramId } };\n}\n\n// GoHighLevel API contact (GET /contacts/{id}) -> raw lead. The webhook body is never trusted:\n// the contact must exist, belong to our sub-account and carry the sync tag.\nfunction fromGhlContact(response, cfg = config) {\n  const c = (response && (response.contact || response)) || {};\n  if (!c.id) return { ok: false, reason: 'contact not found' };\n  if (cfg.ghl.locationId && c.locationId !== cfg.ghl.locationId) return { ok: false, reason: 'contact of another sub-account' };\n  const tags = (Array.isArray(c.tags) ? c.tags : []).map((t) => String(t).toLowerCase());\n  if (cfg.ghl.syncTag && !tags.includes(String(cfg.ghl.syncTag).toLowerCase())) return { ok: false, reason: 'sync tag missing' };\n  const name = cleanName([c.firstName, c.lastName].filter(Boolean).join(' ') || c.contactName || c.name);\n  return { ok: true, raw: { name, email: c.email || '', phone: c.phone || '', message: '', ghlContactId: String(c.id) } };\n}\n\n// `trusted` = Telegram confirmed that the phone belongs to the sender (\"Share my phone\").\n// Everything else was typed by someone, also the contacts in GoHighLevel, which often come from public forms.\n// Typed details are never saved to an existing contact.\nfunction normalizeLead(raw, channel) {\n  if (!config.channels.includes(channel)) throw new Error('unknown channel: ' + channel);\n  const r = raw || {};\n  const name = cleanName(r.name);\n  const { firstname, lastname } = splitName(name);\n  const email = normalizeEmail(r.email);\n  const phone = normalizePhone(r.phone);\n  const typed = [];\n  if (!email && cleanName(r.email)) typed.push('Email as typed: ' + cleanName(r.email));\n  if (!phone && cleanName(r.phone)) typed.push('Phone as typed: ' + cleanName(r.phone));\n  return {\n    channel,\n    trusted: r.trusted === true,\n    name,\n    nameSource: name ? (r.nameSource === 'profile' ? 'profile' : 'given') : '',\n    firstname,\n    lastname,\n    email,\n    phone,\n    telegramId: normalizeTelegramId(r.telegramId),\n    remarks: typed, // extra lines for the agent\n    message: cleanText(r.message, 1000),\n    ghlContactId: cleanText(r.ghlContactId, 64),\n  };\n}\n\nfunction hasKey(lead) {\n  return Boolean(lead && (lead.email || lead.phone || lead.telegramId));\n}\n\n// Soft rate limit for the public webhooks: at most `limit` requests per sender in `windowMs`.\n// `state` is n8n workflow static data; the function changes it in place.\nfunction throttle(state, key, nowMs, limit = config.limits.perSenderPer10Min, windowMs = 600000) {\n  const s = state && typeof state === 'object' ? state : {};\n  const hits = (Array.isArray(s[key]) ? s[key] : []).filter((t) => nowMs - t < windowMs);\n  const allowed = hits.length < limit;\n  const firstRefusal = hits.length === limit; // so that the sender can be told once, not every time\n  if (allowed || firstRefusal) hits.push(nowMs);\n  s[key] = hits;\n  for (const k of Object.keys(s)) {\n    const h = s[k];\n    if (!Array.isArray(h) || !h.length || nowMs - h[h.length - 1] >= windowMs) delete s[k];\n  }\n  return { allowed, firstRefusal, state: s };\n}\n\nfunction contactProps(cfg = config) {\n  return ['email', 'phone', 'firstname', 'lastname', cfg.hubspot.telegramIdProperty, cfg.hubspot.leadChannelProperty, 'hubspot_owner_id'];\n}\n\n// One search call: OR across the keys the lead has (email, phone, Telegram ID).\nfunction contactSearchBody(lead, cfg = config) {\n  const groups = [];\n  if (lead.email) groups.push({ filters: [{ propertyName: 'email', operator: 'EQ', value: lead.email }] });\n  if (lead.phone) groups.push({ filters: [{ propertyName: 'phone', operator: 'EQ', value: lead.phone }] });\n  if (lead.telegramId) groups.push({ filters: [{ propertyName: cfg.hubspot.telegramIdProperty, operator: 'EQ', value: lead.telegramId }] });\n  if (!groups.length) return null;\n  return { filterGroups: groups, properties: contactProps(cfg), limit: 10 };\n}\n\nfunction askPhoneText(cfg = config) {\n  return `Hi! This is ${cfg.business.name}. To request a viewing, send your name, phone number and question in one message, `\n    + `for example: Anna Petrova +1 415 555 0100. Or tap \"Share my phone\" below. `\n    + `An agent will call you back within ${cfg.callbackMinutes} minutes.`;\n}\n\n// A stranger who types someone's phone gets the same text whether or not that person is in the CRM.\n// (Without a phone or email in the message, a sender learns only if their own chat is linked.)\nfunction replyText(lead, cfg = config) {\n  const n = lead.firstname ? ', ' + escapeHtml(lead.firstname) : '';\n  const typed = !lead.trusted && Boolean(lead.phone || lead.email);\n  return `Thank you${n}! Your request is in. An agent will call you back within ${cfg.callbackMinutes} minutes.`\n    + (typed ? ' To write here without repeating your number, send /start and tap \"Share my phone\".' : '');\n}\n\n// What the website form shows. \"Thank you\" means the lead was accepted. The one exception is a bot that\n// filled the hidden field: it gets the same answer, so it does not learn that it was stopped.\nfunction websiteAnswer(result) {\n  if (result.kind === 'lead' || result.reason === REASONS.honeypot) return { code: 200, body: { ok: true } };\n  if (result.reason === REASONS.tooMany) return { code: 429, body: { ok: false, message: 'We already have several requests from you. Please try again in 10 minutes.' } };\n  return { code: 422, body: { ok: false, message: 'Please check your phone or email. Add the country code to the phone, for example +1 415 555 0100.' } };\n}\n\nconst REASONS = {\n  honeypot: 'honeypot field filled',\n  noContact: 'no valid email, phone or Telegram ID',\n  tooMany: 'too many requests from one sender',\n};\n\n// n8n node \"Clean and check lead\": one incoming request -> { kind: 'lead' | 'start' | 'drop', ... }.\n// ctx = { nowMs, state } where state is the workflow static data used by the rate limit.\nfunction cleanAndCheck(channel, input, ctx = {}, cfg = config) {\n  const result = { channel, ...checkRequest(channel, input, ctx, cfg) };\n  if (channel === 'website') result.answer = websiteAnswer(result);\n  return result;\n}\n\n// One home connection has a whole /64 block of IPv6 addresses, so they count as one sender.\nfunction ipKey(ip) {\n  if (!ip.includes(':') || ip.includes('.')) return ip;\n  const [head, tail] = ip.split('::');\n  const left = head ? head.split(':') : [];\n  const right = tail ? tail.split(':') : [];\n  const groups = tail === undefined ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];\n  return groups.slice(0, 4).map((x) => x.replace(/^0+(?=.)/, '').toLowerCase()).join(':') + '::/64';\n}\n\nfunction checkRequest(channel, input, ctx, cfg) {\n  let raw = {};\n  let chatId = '';\n  let senderKey = '';\n  let limit = cfg.limits.perSenderPer10Min;\n  const refusal = () => {\n    if (!senderKey || !ctx.state) return null;\n    const r = throttle(ctx.state, senderKey, ctx.nowMs || Date.now(), limit, 600000);\n    if (r.allowed) return null;\n    if (channel === 'telegram' && r.firstRefusal) return { kind: 'start', chatId, replyText: 'That is a lot of messages at once. Please wait 10 minutes and write again.' };\n    return { kind: 'drop', reason: REASONS.tooMany };\n  };\n  if (channel === 'telegram') {\n    const t = fromTelegram(input);\n    if (t.kind === 'ignore') return { kind: 'drop', reason: 'not a private text or contact message' };\n    chatId = t.chatId;\n    senderKey = 'tg:' + t.telegramId;\n    limit = cfg.limits.perTelegramUserPer10Min;\n    if (t.kind === 'start') return refusal() || { kind: 'start', chatId, replyText: askPhoneText(cfg) };\n    raw = t.raw.name ? t.raw : { ...t.raw, name: t.profileName, nameSource: 'profile' };\n  } else if (channel === 'ghl') {\n    let resp = input;\n    if (input && typeof input.statusCode === 'number') {\n      // Full HTTP response of GET /contacts/{id}: a bad or forged id is dropped quietly,\n      // anything else that is not 2xx stops the run so the error alert fires.\n      const sc = input.statusCode;\n      if (sc === 400 || sc === 404 || sc === 422) return { kind: 'drop', reason: `GoHighLevel contact not found (${sc})` };\n      if (sc < 200 || sc >= 300) throw new Error(`GoHighLevel API answered ${sc}`);\n      resp = input.body;\n    }\n    const g = fromGhlContact(resp, cfg);\n    if (!g.ok) return { kind: 'drop', reason: g.reason };\n    raw = g.raw;\n    senderKey = 'ghl:' + g.raw.ghlContactId;\n  } else {\n    const body = (input && input.body) || {};\n    if (body.hr_ref2) return { kind: 'drop', reason: REASONS.honeypot };\n    raw = { name: body.name, email: body.email, phone: body.phone, message: body.message };\n    const h = (input && input.headers) || {};\n    // The last address is the one added by the proxy next to n8n; earlier ones can be forged by the sender.\n    const ip = asText(h['x-forwarded-for']).split(',').pop().trim() || asText(h['x-real-ip']).trim() || 'unknown';\n    senderKey = 'web:' + ipKey(ip.slice(0, 45));\n  }\n  const lead = normalizeLead(raw, channel);\n  if (!hasKey(lead)) return { kind: 'drop', reason: REASONS.noContact };\n  return refusal() || { kind: 'lead', lead, chatId, searchBody: contactSearchBody(lead, cfg) };\n}\n\n// ---------- this node ----------\n// The GoHighLevel branch arrives as a full HTTP response, Telegram as an update, the form as a webhook request.\nconst input = $input.first().json;\nconst channel = typeof input.statusCode === 'number' ? 'ghl' : (input.update_id || input.message ? 'telegram' : 'website');\nconst memory = $getWorkflowStaticData('global');\nmemory.hits = memory.hits || {};\nreturn [{ json: cleanAndCheck(channel, input, { nowMs: Date.now(), state: memory.hits }, config) }];\n"
+      }
+    },
+    {
+      "name": "Telegram bot",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.5,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Telegram bot"
+        }
+      }
+    },
+    {
+      "name": "GoHighLevel",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "realty-ghl-lead",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": {
+          "onlyRunIf": "={{ Boolean($json.body && typeof $json.body.contact_id === 'string' && /^[A-Za-z0-9]{10,40}$/.test($json.body.contact_id)) }}"
+        }
+      }
+    },
+    {
+      "name": "Read contact in GoHighLevel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        440,
+        400
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://services.leadconnectorhq.com/contacts/' + $('GoHighLevel').first().json.body.contact_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Version",
+              "value": "2021-07-28"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "GHL Private Integration"
+        }
+      }
+    },
+    {
+      "name": "What came in?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        1760,
+        200
+      ],
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.kind }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "lead"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Lead"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.kind }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "start"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Bot started"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "Not a lead"
+        }
+      }
+    },
+    {
+      "name": "Find contact in HubSpot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2000,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.searchBody) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "HubSpot private app"
+        }
+      }
+    },
+    {
+      "name": "Decide: new or known",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2220,
+        200
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Settings: the only part that changes between projects.\nconst config = {\n  \"business\": {\n    \"name\": \"Harbor Realty\"\n  },\n  \"hubspot\": {\n    \"pipelineId\": \"YOUR_PIPELINE_ID\",\n    \"stages\": {\n      \"new\": \"YOUR_STAGE_NEW_ID\"\n    },\n    \"closedStages\": [\n      \"closedwon\",\n      \"closedlost\"\n    ],\n    \"owners\": [\n      \"YOUR_OWNER_ID\"\n    ],\n    \"telegramIdProperty\": \"telegram_id\",\n    \"leadChannelProperty\": \"lead_chanel\",\n    \"leadChannelValues\": {\n      \"website\": \"Website\",\n      \"telegram\": \"Telegram\",\n      \"ghl\": \"GHL\"\n    }\n  },\n  \"ghl\": {\n    \"locationId\": \"YOUR_GHL_LOCATION_ID\",\n    \"syncTag\": \"hubspot_sync\"\n  },\n  \"channels\": [\n    \"website\",\n    \"telegram\",\n    \"ghl\"\n  ],\n  \"channelLabels\": {\n    \"website\": \"Website\",\n    \"telegram\": \"Telegram\",\n    \"ghl\": \"GoHighLevel\"\n  },\n  \"callbackMinutes\": 5,\n  \"defaultRegionCode\": \"+1\",\n  \"nationalNumberLength\": 10,\n  \"limits\": {\n    \"perSenderPer10Min\": 5,\n    \"perTelegramUserPer10Min\": 10\n  }\n};\n\n// Generated from src/dedupe_core.js by scripts/build_code_nodes.js. Edit there, run the tests, then rebuild.\n\nconst EMAIL_RE = /^[a-z0-9!#$%&'*+/=?^_{|}~-]+(?:\\.[a-z0-9!#$%&'*+/=?^_{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$/i;\n\n// Public input: only text and numbers count. Objects and arrays become empty text, so a crafted\n// request cannot crash the run.\nfunction asText(v) {\n  return typeof v === 'string' || typeof v === 'number' ? String(v) : '';\n}\n\n// Cut to a length without leaving half of an emoji, which HubSpot could refuse.\nfunction cut(s, max) {\n  return s.slice(0, max).replace(/[\\ud800-\\udbff](?![\\udc00-\\udfff])|(?<![\\ud800-\\udbff])[\\udc00-\\udfff]/g, '');\n}\n\nfunction normalizeEmail(v) {\n  const s = asText(v).trim().toLowerCase();\n  return s.length <= 254 && EMAIL_RE.test(s) ? s : '';\n}\n\n// Phone in international format (E.164). A number without a country code is accepted only when it\n// has the length of a number of the default region; otherwise the country is unknown and '' is returned.\n// Tuned for North American numbers; a client deployment would use libphonenumber.\nfunction normalizePhone(v, region = config.defaultRegionCode, nationalLength = config.nationalNumberLength) {\n  let s = asText(v).trim();\n  if (!s || s.length > 40) return ''; // no phone is this long, and the pattern below is slow on long input\n  s = s.replace(/\\s*(?:ext|x)\\.?\\s*\\d{1,6}$/i, '');\n  const plus = s.startsWith('+') || s.startsWith('00');\n  if (plus) s = s.replace('(0)', ''); // \"+44 (0)20 ...\": the zero is dialled only inside the country\n  s = s.replace(/^00/, '').replace(/\\D/g, '');\n  const rd = asText(region).replace(/\\D/g, '');\n  const full = Boolean(rd) && s.startsWith(rd) && s.length === rd.length + nationalLength;\n  if (full) return '+' + s; // \"+1 415 555 0100\" or \"1 415 555 0100\"\n  if (plus) return s.length >= 8 && s.length <= 15 && !s.startsWith('0') && !(rd && s.startsWith(rd)) ? '+' + s : '';\n  return rd && s.length === nationalLength ? '+' + rd + s : '';\n}\n\nfunction normalizeTelegramId(v) {\n  const s = asText(v).trim();\n  return /^\\d{3,20}$/.test(s) ? s : '';\n}\n\nfunction escapeHtml(v) {\n  return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n}\n\nfunction hasKey(lead) {\n  return Boolean(lead && (lead.email || lead.phone || lead.telegramId));\n}\n\nfunction toContact(c, cfg = config) {\n  const p = (c && c.properties) || {};\n  return {\n    id: String(c.id),\n    email: normalizeEmail(p.email),\n    phone: normalizePhone(p.phone),\n    firstname: p.firstname || '',\n    lastname: p.lastname || '',\n    telegramId: normalizeTelegramId(p[cfg.hubspot.telegramIdProperty]),\n    leadChannel: p[cfg.hubspot.leadChannelProperty] || '',\n    ownerId: p.hubspot_owner_id ? String(p.hubspot_owner_id) : '',\n  };\n}\n\n// Which found contacts match which key of the lead (compared after the same normalization).\nfunction matchContacts(lead, results, cfg = config) {\n  const list = (Array.isArray(results) ? results : []).map((c) => toContact(c, cfg));\n  return {\n    byEmail: lead.email ? list.filter((c) => c.email === lead.email) : [],\n    byPhone: lead.phone ? list.filter((c) => c.phone === lead.phone) : [],\n    byTelegram: lead.telegramId ? list.filter((c) => c.telegramId === lead.telegramId) : [],\n  };\n}\n\nconst asList = (v) => (Array.isArray(v) ? v : v ? [v] : []);\n\n// existing = { byEmail, byPhone, byTelegram }: contacts (or lists of contacts) found for each key.\nfunction planActions(lead, existing, cfg = config) {\n  if (!hasKey(lead)) return { action: 'reject', reason: 'no contact key (email, phone or Telegram ID)' };\n  const m = existing || {};\n  const all = [].concat(asList(m.byEmail), asList(m.byPhone), asList(m.byTelegram));\n  const ids = Array.from(new Set(all.map((c) => String(c.id))));\n  if (ids.length > 1) return { action: 'review', reason: 'keys point to different contacts', contactIds: ids };\n  if (!ids.length) {\n    if (lead.channel === 'telegram' && !lead.phone && !lead.email) {\n      return { action: 'ask_phone', reason: 'new Telegram lead without a phone number' };\n    }\n    return { action: 'create' };\n  }\n  const found = all.find((c) => String(c.id) === ids[0]);\n  if (lead.telegramId && found.telegramId && found.telegramId !== lead.telegramId) {\n    return { action: 'review', reason: 'the contact already has another Telegram ID', contactIds: ids };\n  }\n  return { action: 'known', contactId: String(found.id) };\n}\n\n// Existing owner stays. New leads go to the owners in turn; `turns` is n8n workflow static data.\nfunction pickOwner(owners, existingOwnerId, turns = {}) {\n  if (existingOwnerId) return String(existingOwnerId);\n  const list = (owners || []).map(String).filter((o) => o && !o.startsWith('YOUR_'));\n  if (!list.length) return '';\n  const turn = (Number(turns.next) || 0) % list.length;\n  turns.next = (turn + 1) % list.length;\n  return list[turn];\n}\n\nconst assoc = (id, typeId) => ({ to: { id: String(id) }, types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: typeId }] });\n\nconst TASK_TO_CONTACT = 204; // HubSpot association type\n\n// Everything known about a new person. The Telegram chat is linked only when the phone was shared, not typed.\nfunction newContactProperties(lead, ownerId, cfg = config) {\n  const properties = {};\n  if (lead.firstname) properties.firstname = lead.firstname;\n  if (lead.lastname) properties.lastname = lead.lastname;\n  if (lead.email) properties.email = lead.email;\n  if (lead.phone) properties.phone = lead.phone;\n  if (lead.telegramId && lead.trusted) properties[cfg.hubspot.telegramIdProperty] = lead.telegramId;\n  properties[cfg.hubspot.leadChannelProperty] = cfg.hubspot.leadChannelValues[lead.channel];\n  if (ownerId) properties.hubspot_owner_id = ownerId;\n  return properties;\n}\n\nfunction contactCreateRequest(lead, ownerId, cfg = config) {\n  if (lead.email) {\n    // Upsert by email is atomic: two parallel requests for one email never create two contacts.\n    // Only the email is sent. HubSpot answers new: true or false, and the next step fills in the\n    // rest for a new contact only, so a contact the search has not indexed yet is not overwritten.\n    return { method: 'POST', path: '/crm/v3/objects/contacts/batch/upsert', body: { inputs: [{ idProperty: 'email', id: lead.email, properties: { email: lead.email } }] } };\n  }\n  return { method: 'POST', path: '/crm/v3/objects/contacts', body: { properties: newContactProperties(lead, ownerId, cfg) } };\n}\n\n// Known person. Confirmed details fill empty fields; typed ones go only into the note.\n// Names, email, phone, owner and the first lead channel are never overwritten; an empty owner or channel is filled in.\nfunction contactUpdateProperties(lead, found, ownerId, cfg = config) {\n  const props = {};\n  if (lead.trusted) {\n    if (!found.firstname && lead.firstname) props.firstname = lead.firstname;\n    if (!found.lastname && lead.lastname) props.lastname = lead.lastname;\n    if (!found.email && lead.email) props.email = lead.email;\n    if (!found.phone && lead.phone) props.phone = lead.phone;\n    if (!found.telegramId && lead.telegramId) props[cfg.hubspot.telegramIdProperty] = lead.telegramId;\n  }\n  if (!found.ownerId && ownerId) props.hubspot_owner_id = ownerId;\n  // Always present, so the update is never empty: the stored channel if there is one, else this channel.\n  props[cfg.hubspot.leadChannelProperty] = found.leadChannel || cfg.hubspot.leadChannelValues[lead.channel];\n  return props;\n}\n\n// What the agent should confirm on the call: typed details that differ from the contact.\nfunction detailsToConfirm(lead, found) {\n  if (lead.trusted) return [];\n  const differ = [];\n  const name = [found.firstname, found.lastname].filter(Boolean).join(' ');\n  if (lead.nameSource === 'given' && lead.name.toLowerCase() !== name.toLowerCase()) differ.push('name');\n  if (lead.phone && lead.phone !== found.phone) differ.push('phone');\n  if (lead.email && lead.email !== found.email) differ.push('email');\n  return differ.length ? [`Not saved to the contact, please confirm: ${differ.join(', ')}`] : [];\n}\n\n// A Telegram profile name is not shown as \"Name:\": it is a display name, not what the lead gave.\nfunction leadDetails(lead, cfg = config) {\n  const lines = [];\n  if (lead.name && lead.nameSource !== 'profile') lines.push('Name: ' + lead.name);\n  if (lead.phone) lines.push('Phone: ' + lead.phone);\n  if (lead.email) lines.push('Email: ' + lead.email);\n  if (lead.message) lines.push('Message: ' + lead.message.replace(/\\n+/g, ' ')); // one line, so it cannot imitate other fields\n  lines.push('Channel: ' + cfg.channelLabels[lead.channel]);\n  return lines.concat(lead.remarks || []);\n}\n\nconst htmlLines = (lines) => lines.map(escapeHtml).join('<br>');\n\nfunction dealBody(lead, displayName, ownerId, cfg = config) {\n  const properties = {\n    dealname: `${displayName || 'New lead'} · ${cfg.channelLabels[lead.channel]}`,\n    pipeline: cfg.hubspot.pipelineId,\n    dealstage: cfg.hubspot.stages.new,\n    description: cut(leadDetails(lead, cfg).join('\\n'), 2000),\n  };\n  if (ownerId) properties.hubspot_owner_id = ownerId;\n  return { properties };\n}\n\nfunction taskBody(lead, displayName, ownerId, nowMs, cfg = config) {\n  const properties = {\n    hs_timestamp: new Date(nowMs + cfg.callbackMinutes * 60000).toISOString(),\n    hs_task_subject: `Call back within ${cfg.callbackMinutes} minutes: ${displayName || 'new lead'}`,\n    hs_task_body: htmlLines(['New viewing request.'].concat(leadDetails(lead, cfg))),\n    hs_task_status: 'NOT_STARTED',\n    hs_task_priority: 'HIGH',\n    hs_task_type: 'CALL',\n  };\n  if (ownerId) properties.hubspot_owner_id = ownerId;\n  return { properties };\n}\n\n// Repeat inquiry on an open deal.\nfunction noteBody(lead, ownerId, nowMs, cfg = config) {\n  const properties = {\n    hs_timestamp: new Date(nowMs).toISOString(),\n    hs_note_body: `<p><strong>Repeat inquiry via ${escapeHtml(cfg.channelLabels[lead.channel])}</strong></p><p>${htmlLines(leadDetails(lead, cfg))}</p>`,\n  };\n  if (ownerId) properties.hubspot_owner_id = ownerId;\n  return { properties };\n}\n\nfunction reviewTaskBody(lead, displayName, contactIds, ownerId, nowMs, reason, cfg = config) {\n  const properties = {\n    hs_timestamp: new Date(nowMs + cfg.callbackMinutes * 60000).toISOString(),\n    hs_task_subject: `Check possible duplicate, then call back: ${displayName || 'new lead'}`,\n    hs_task_body: htmlLines([`Not merged automatically: ${reason}.`].concat(leadDetails(lead, cfg))),\n    hs_task_status: 'NOT_STARTED',\n    hs_task_priority: 'HIGH',\n    hs_task_type: 'TODO',\n  };\n  if (ownerId) properties.hubspot_owner_id = ownerId;\n  return { properties, associations: contactIds.map((id) => assoc(id, TASK_TO_CONTACT)) };\n}\n\n// Open deal of this contact in our pipeline (any stage except the closed ones).\nfunction openDealSearchBody(contactId, cfg = config) {\n  return {\n    filterGroups: [{\n      filters: [\n        { propertyName: 'associations.contact', operator: 'EQ', value: String(contactId) },\n        { propertyName: 'pipeline', operator: 'EQ', value: cfg.hubspot.pipelineId },\n        { propertyName: 'dealstage', operator: 'NOT_IN', values: cfg.hubspot.closedStages },\n      ],\n    }],\n    properties: ['dealname', 'dealstage', 'pipeline'],\n    sorts: [{ propertyName: 'createdate', direction: 'DESCENDING' }],\n    limit: 1,\n  };\n}\n\nfunction askPhoneText(cfg = config) {\n  return `Hi! This is ${cfg.business.name}. To request a viewing, send your name, phone number and question in one message, `\n    + `for example: Anna Petrova +1 415 555 0100. Or tap \"Share my phone\" below. `\n    + `An agent will call you back within ${cfg.callbackMinutes} minutes.`;\n}\n\n// A stranger who types someone's phone gets the same text whether or not that person is in the CRM.\n// (Without a phone or email in the message, a sender learns only if their own chat is linked.)\nfunction replyText(lead, cfg = config) {\n  const n = lead.firstname ? ', ' + escapeHtml(lead.firstname) : '';\n  const typed = !lead.trusted && Boolean(lead.phone || lead.email);\n  return `Thank you${n}! Your request is in. An agent will call you back within ${cfg.callbackMinutes} minutes.`\n    + (typed ? ' To write here without repeating your number, send /start and tap \"Share my phone\".' : '');\n}\n\n// n8n node \"Decide: new or known\": lead + HubSpot search results -> the plan and every request body.\n// Association IDs are added in the HTTP nodes, because the contact and deal IDs exist only after they are created.\nfunction decide(request, searchResults, chatId, nowMs, cfg = config, turns = {}) {\n  let lead = request;\n  const matches = matchContacts(lead, searchResults, cfg);\n  const plan = planActions(lead, matches, cfg);\n  const all = [].concat(matches.byEmail, matches.byPhone, matches.byTelegram);\n  const found = plan.contactId ? all.find((c) => c.id === plan.contactId) : null;\n  // A conflict goes to the owner of a matching contact. Asking for a phone does not use up a turn.\n  const known = found || (plan.action === 'review' && all.find((c) => c.ownerId)) || {};\n  const ownerId = plan.action === 'ask_phone' ? '' : pickOwner(cfg.hubspot.owners, known.ownerId, turns);\n  const displayName = (found && [found.firstname, found.lastname].filter(Boolean).join(' ')) || lead.name || 'New lead';\n  const remarks = (lead.remarks || []).concat(found ? detailsToConfirm(lead, found) : []);\n  if (lead.channel === 'telegram' && !lead.trusted && (lead.phone || lead.email)) remarks.push('Typed in Telegram, the chat is not linked to the contact');\n  lead = { ...lead, remarks };\n  const out = {\n    action: plan.action,\n    reason: plan.reason || '',\n    lead,\n    chatId: chatId || '',\n    ownerId,\n    displayName,\n    replyText: plan.action === 'ask_phone' ? askPhoneText(cfg) : replyText(lead, cfg),\n  };\n  if (plan.action === 'create') {\n    out.createRequest = contactCreateRequest(lead, ownerId, cfg);\n    out.newContactProperties = newContactProperties(lead, ownerId, cfg);\n    out.deal = dealBody(lead, displayName, ownerId, cfg);\n    out.task = taskBody(lead, displayName, ownerId, nowMs, cfg);\n  } else if (plan.action === 'known') {\n    out.contactId = plan.contactId;\n    out.updateProperties = contactUpdateProperties(lead, found, ownerId, cfg);\n    out.openDealSearch = openDealSearchBody(plan.contactId, cfg);\n    out.note = noteBody(lead, ownerId, nowMs, cfg);\n    out.deal = dealBody(lead, displayName, ownerId, cfg); // used only when there is no open deal\n    out.task = taskBody(lead, displayName, ownerId, nowMs, cfg);\n  } else if (plan.action === 'review') {\n    out.contactIds = plan.contactIds;\n    out.reviewTask = reviewTaskBody(lead, displayName, plan.contactIds, ownerId, nowMs, plan.reason, cfg);\n  }\n  return out;\n}\n\n// ---------- this node ----------\nconst request = $('Clean and check lead').first().json;\nconst found = $input.first().json.results || [];\nconst memory = $getWorkflowStaticData('global');\nmemory.owners = memory.owners || {};\nreturn [{ json: decide(request.lead, found, request.chatId, Date.now(), config, memory.owners) }];\n"
+      }
+    },
+    {
+      "name": "Route",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        2440,
+        200
+      ],
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "create"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "New contact"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "known"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Known contact"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "review"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Possible duplicate"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "ask_phone"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "No phone yet"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "name": "Create contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2740,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.hubapi.com' + $json.createRequest.path }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.createRequest.body) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "HubSpot private app"
+        }
+      }
+    },
+    {
+      "name": "Create deal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3660,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: $('Decide: new or known').first().json.deal.properties, associations: [ { to: { id: String($('Decide: new or known').first().json.contactId || $('Create contact').first().json.id || $('Create contact').first().json.results[0].id) }, types: [ { associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 3 } ] } ] }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "HubSpot private app"
+        }
+      }
+    },
+    {
+      "name": "Create call-back task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3880,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/tasks",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: $('Decide: new or known').first().json.task.properties, associations: [ { to: { id: String($('Decide: new or known').first().json.contactId || $('Create contact').first().json.id || $('Create contact').first().json.results[0].id) }, types: [ { associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 204 } ] }, { to: { id: String($json.id) }, types: [ { associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 216 } ] } ] }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "HubSpot private app"
+        }
+      }
+    },
+    {
+      "name": "From Telegram?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        4160,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $('Decide: new or known').first().json.lead.channel }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "telegram"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "name": "Confirm in Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        4400,
+        200
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $('Decide: new or known').first().json.chatId }}",
+        "text": "={{ $('Decide: new or known').first().json.replyText }}",
+        "replyMarkup": "replyKeyboardRemove",
+        "replyKeyboardRemove": {
+          "remove_keyboard": true
+        },
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Telegram bot"
+        }
+      }
+    },
+    {
+      "name": "Update contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2740,
+        200
+      ],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ 'https://api.hubapi.com/crm/v3/objects/contacts/' + $json.contactId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: $json.updateProperties }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "HubSpot private app"
+        }
+      }
+    },
+    {
+      "name": "Find open deal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2960,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Decide: new or known').first().json.openDealSearch) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "HubSpot private app"
+        }
+      }
+    },
+    {
+      "name": "Has an open deal?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        3180,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.total }}",
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              },
+              "rightValue": 0
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "name": "Add note to deal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3660,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/notes",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: $('Decide: new or known').first().json.note.properties, associations: [ { to: { id: String($('Decide: new or known').first().json.contactId) }, types: [ { associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 202 } ] }, { to: { id: String($json.results[0].id) }, types: [ { associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 214 } ] } ] }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "HubSpot private app"
+        }
+      }
+    },
+    {
+      "name": "Create review task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3660,
+        400
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/tasks",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.reviewTask) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "HubSpot private app"
+        }
+      }
+    },
+    {
+      "name": "Ask for phone",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2740,
+        640
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.replyText }}",
+        "replyMarkup": "replyKeyboard",
+        "replyKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "Share my phone",
+                    "additionalFields": {
+                      "request_contact": true
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "replyKeyboardOptions": {
+          "resize_keyboard": true,
+          "one_time_keyboard": true
+        },
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Telegram bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "name": "Ignore: spam or no contact",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2000,
+        480
+      ],
+      "parameters": {}
+    },
+    {
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        -180
+      ],
+      "parameters": {
+        "content": "## 1. Three sources, one clean lead\nWebsite form, Telegram bot and GoHighLevel. Email, phone and name are put into one format. The form explains what to correct when a lead is not accepted.",
+        "color": 7,
+        "width": 1780,
+        "height": 920
+      }
+    },
+    {
+      "name": "Note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1720,
+        -180
+      ],
+      "parameters": {
+        "content": "## 2. Is this person already in HubSpot?\nSearch by email, phone and Telegram ID in one request.",
+        "color": 5,
+        "width": 920,
+        "height": 920
+      }
+    },
+    {
+      "name": "Note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2660,
+        -180
+      ],
+      "parameters": {
+        "content": "## 3. HubSpot: contact, deal, owner, call-back task\nNew person: contact, deal and a task to call back within 5 minutes. Known person: a note on the open deal. Typed details are never saved to an existing contact.",
+        "color": 4,
+        "width": 1420,
+        "height": 760
+      }
+    },
+    {
+      "name": "Note 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        4100,
+        -180
+      ],
+      "parameters": {
+        "content": "## 4. Reply\nTelegram leads get an answer in the chat.",
+        "color": 6,
+        "width": 500,
+        "height": 760
+      }
+    },
+    {
+      "name": "GoHighLevel busy?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        660,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.statusCode === 429 || $json.statusCode >= 500 ? 'busy' : 'ok' }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "busy"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "name": "Wait 20 seconds",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.2,
+      "position": [
+        660,
+        580
+      ],
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": 20,
+        "unit": "seconds"
+      }
+    },
+    {
+      "name": "Read contact again",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        860,
+        580
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://services.leadconnectorhq.com/contacts/' + $('GoHighLevel').first().json.body.contact_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Version",
+              "value": "2021-07-28"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "GHL Private Integration"
+        }
+      }
+    },
+    {
+      "name": "From the website?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1300,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.channel }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "website"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "name": "Answer the form",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1520,
+        40
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.answer.body) }}",
+        "options": {
+          "responseCode": "={{ $json.answer.code }}"
+        }
+      }
+    },
+    {
+      "name": "Fill in new contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2960,
+        0
+      ],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ 'https://api.hubapi.com/crm/v3/objects/contacts/' + ($json.results ? $json.results[0].id : $json.id) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: $json.results && $json.results[0].new === false ? { email: $('Decide: new or known').first().json.lead.email } : $('Decide: new or known').first().json.newContactProperties }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "HubSpot private app"
+        }
+      }
+    },
+    {
+      "name": "Answer GoHighLevel",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        220,
+        400
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ received: true }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Website form": {
+      "main": [
+        [
+          {
+            "node": "Clean and check lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram bot": {
+      "main": [
+        [
+          {
+            "node": "Clean and check lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "What came in?": {
+      "main": [
+        [
+          {
+            "node": "Find contact in HubSpot",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask for phone",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ignore: spam or no contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find contact in HubSpot": {
+      "main": [
+        [
+          {
+            "node": "Decide: new or known",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide: new or known": {
+      "main": [
+        [
+          {
+            "node": "Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route": {
+      "main": [
+        [
+          {
+            "node": "Create contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Update contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create review task",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask for phone",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create deal": {
+      "main": [
+        [
+          {
+            "node": "Create call-back task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create call-back task": {
+      "main": [
+        [
+          {
+            "node": "From Telegram?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "From Telegram?": {
+      "main": [
+        [
+          {
+            "node": "Confirm in Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update contact": {
+      "main": [
+        [
+          {
+            "node": "Find open deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find open deal": {
+      "main": [
+        [
+          {
+            "node": "Has an open deal?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has an open deal?": {
+      "main": [
+        [
+          {
+            "node": "Add note to deal",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add note to deal": {
+      "main": [
+        [
+          {
+            "node": "From Telegram?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create review task": {
+      "main": [
+        [
+          {
+            "node": "From Telegram?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read contact in GoHighLevel": {
+      "main": [
+        [
+          {
+            "node": "GoHighLevel busy?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GoHighLevel busy?": {
+      "main": [
+        [
+          {
+            "node": "Wait 20 seconds",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Clean and check lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 20 seconds": {
+      "main": [
+        [
+          {
+            "node": "Read contact again",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read contact again": {
+      "main": [
+        [
+          {
+            "node": "Clean and check lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean and check lead": {
+      "main": [
+        [
+          {
+            "node": "From the website?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "From the website?": {
+      "main": [
+        [
+          {
+            "node": "Answer the form",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "What came in?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer the form": {
+      "main": [
+        [
+          {
+            "node": "What came in?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create contact": {
+      "main": [
+        [
+          {
+            "node": "Fill in new contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fill in new contact": {
+      "main": [
+        [
+          {
+            "node": "Create deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GoHighLevel": {
+      "main": [
+        [
+          {
+            "node": "Answer GoHighLevel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer GoHighLevel": {
+      "main": [
+        [
+          {
+            "node": "Read contact in GoHighLevel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "executionTimeout": 120,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "active": false
+}
